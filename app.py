@@ -80,11 +80,10 @@ STUDENT_CACHE = {}
 SENT_REMINDERS = set()
 
 # ============================================================================
-# ДЕКОРАТОР ДЛЯ БЕЗОПАСНОЙ ОБРАБОТКИ CALLBACK (исправлен с functools.wraps)
+# ДЕКОРАТОР ДЛЯ БЕЗОПАСНОЙ ОБРАБОТКИ CALLBACK
 # ============================================================================
 
 def safe_handler(func):
-    """Декоратор для перехвата исключений в callback-обработчиках"""
     @functools.wraps(func)
     async def wrapper(callback: types.CallbackQuery, *args, **kwargs):
         try:
@@ -961,7 +960,7 @@ def format_schedule_for_preview(schedule_dict: Dict) -> str:
     return message
 
 # ============================================================================
-# ОБРАБОТЧИКИ СООБЩЕНИЙ (с декоратором safe_handler – исправленным)
+# ОБРАБОТЧИКИ СООБЩЕНИЙ (с декоратором safe_handler)
 # ============================================================================
 
 async def start_handler(message: types.Message):
@@ -1497,21 +1496,28 @@ async def tutor_reschedule_pick_handler(callback: types.CallbackQuery, state: FS
         "Saturday": "Суббота"
     }
     
-    kb = InlineKeyboardMarkup(inline_keyboard=[])
+    buttons = []
     
     for day_name in ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]:
         times = get_available_times(day_name, schedule)
-        
         if times:
             date_obj, date_str = week[day_name]
             btn_text = f"{days_ru[day_name]}, {date_str}"
-            kb.inline_keyboard.append([
-                InlineKeyboardButton(text=btn_text, callback_data=f"tutor_reschedule_day_{day_name}")
-            ])
+            callback_data = f"tutor_reschedule_day_{day_name}"
+            buttons.append([InlineKeyboardButton(text=btn_text, callback_data=callback_data)])
     
-    kb.inline_keyboard.append([
-        [InlineKeyboardButton(text="⬅️ Назад", callback_data="back_to_menu")]
-    ])
+    if not buttons:
+        await callback.answer("❌ Нет доступных дней для переноса", show_alert=True)
+        await callback.message.edit_text(
+            "❌ Нет доступных дней для переноса. Попробуйте позже.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="⬅️ Вернуться в меню", callback_data="back_to_menu")]
+            ])
+        )
+        return
+    
+    buttons.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="back_to_menu")])
+    kb = InlineKeyboardMarkup(inline_keyboard=buttons)
     
     await callback.message.edit_text(
         f"📅 Выберите новый день для {student_name} ({subject}):",
@@ -1803,6 +1809,10 @@ async def reschedule_lesson_handler(callback: types.CallbackQuery, state: FSMCon
     print("✅ Клавиатура для переноса отправлена")
     await callback.answer()
 
+# ============================================================================
+# ИСПРАВЛЕННЫЙ reschedule_pick_handler (С ПРОВЕРКАМИ И ПРИНТАМИ)
+# ============================================================================
+
 @safe_handler
 async def reschedule_pick_handler(callback: types.CallbackQuery, state: FSMContext):
     print(f"📞 reschedule_pick_handler вызван, data: {callback.data}")
@@ -1846,7 +1856,7 @@ async def reschedule_pick_handler(callback: types.CallbackQuery, state: FSMConte
         "Saturday": "Суббота"
     }
     
-    kb = InlineKeyboardMarkup(inline_keyboard=[])
+    buttons = []
     added_days = 0
     
     for day_name in ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]:
@@ -1855,9 +1865,11 @@ async def reschedule_pick_handler(callback: types.CallbackQuery, state: FSMConte
         if times:
             date_obj, date_str = week[day_name]
             btn_text = f"{days_ru[day_name]}, {date_str}"
-            kb.inline_keyboard.append([
-                InlineKeyboardButton(text=btn_text, callback_data=f"reschedule_day_{day_name}")
-            ])
+            # Приводим к строке на всякий случай
+            btn_text = str(btn_text)
+            callback_data = f"reschedule_day_{day_name}"
+            print(f"📞 Добавляем кнопку: text='{btn_text}', callback='{callback_data}'")
+            buttons.append([InlineKeyboardButton(text=btn_text, callback_data=callback_data)])
             added_days += 1
     
     if added_days == 0:
@@ -1870,14 +1882,17 @@ async def reschedule_pick_handler(callback: types.CallbackQuery, state: FSMConte
         )
         return
     
-    kb.inline_keyboard.append([
-        [InlineKeyboardButton(text="⬅️ Назад", callback_data="back_to_menu")]
-    ])
+    buttons.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="back_to_menu")])
+    kb = InlineKeyboardMarkup(inline_keyboard=buttons)
     
     await callback.message.edit_text("📅 Выберите новый день:", reply_markup=kb)
     print("✅ Клавиатура с днями отправлена")
     await state.set_state(RescheduleStates.waiting_for_new_time)
     await callback.answer()
+
+# ============================================================================
+# ОСТАЛЬНЫЕ ОБРАБОТЧИКИ (reschedule_day, confirm, cancel, etc.)
+# ============================================================================
 
 @safe_handler
 async def reschedule_day_handler(callback: types.CallbackQuery, state: FSMContext):
