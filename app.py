@@ -5,6 +5,7 @@ import asyncio
 import sys
 import json
 import uuid
+import functools
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional, Dict, List, Tuple, Union
@@ -79,11 +80,12 @@ STUDENT_CACHE = {}
 SENT_REMINDERS = set()
 
 # ============================================================================
-# ДЕКОРАТОР ДЛЯ БЕЗОПАСНОЙ ОБРАБОТКИ CALLBACK
+# ДЕКОРАТОР ДЛЯ БЕЗОПАСНОЙ ОБРАБОТКИ CALLBACK (исправлен с functools.wraps)
 # ============================================================================
 
 def safe_handler(func):
     """Декоратор для перехвата исключений в callback-обработчиках"""
+    @functools.wraps(func)
     async def wrapper(callback: types.CallbackQuery, *args, **kwargs):
         try:
             return await func(callback, *args, **kwargs)
@@ -959,7 +961,7 @@ def format_schedule_for_preview(schedule_dict: Dict) -> str:
     return message
 
 # ============================================================================
-# ОБРАБОТЧИКИ СООБЩЕНИЙ (с декоратором safe_handler)
+# ОБРАБОТЧИКИ СООБЩЕНИЙ (с декоратором safe_handler – исправленным)
 # ============================================================================
 
 async def start_handler(message: types.Message):
