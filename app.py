@@ -7,7 +7,7 @@ import json
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Optional, Dict, List, Tuple
+from typing import Optional, Dict, List, Tuple, Union
 from aiohttp import web, ClientSession
 from aiogram import Bot, Dispatcher, types, F
 from aiogram.fsm.context import FSMContext
@@ -79,6 +79,25 @@ STUDENT_CACHE = {}
 SENT_REMINDERS = set()
 
 # ============================================================================
+# ДЕКОРАТОР ДЛЯ БЕЗОПАСНОЙ ОБРАБОТКИ CALLBACK
+# ============================================================================
+
+def safe_handler(func):
+    """Декоратор для перехвата исключений в callback-обработчиках"""
+    async def wrapper(callback: types.CallbackQuery, *args, **kwargs):
+        try:
+            return await func(callback, *args, **kwargs)
+        except Exception as e:
+            print(f"❌ Ошибка в {func.__name__}: {e}")
+            import traceback
+            traceback.print_exc()
+            try:
+                await callback.answer("⚠️ Произошла ошибка. Попробуйте позже.", show_alert=True)
+            except:
+                pass
+    return wrapper
+
+# ============================================================================
 # ФУНКЦИИ РАБОТЫ С JSON
 # ============================================================================
 
@@ -96,7 +115,6 @@ def load_json(filepath):
 def save_json(filepath, data):
     try:
         filepath.parent.mkdir(parents=True, exist_ok=True)
-        
         if not data and filepath.name not in ["pending_requests.json", "pending_reschedules.json", "pending_cancels.json", "pending_tutor_reschedules.json"]:
             print(f"⚠️ ВНИМАНИЕ: Попытка сохранить пустые данные в {filepath.name}")
             if filepath.name in ["schedule.json", "confirmed_lessons.json"]:
@@ -509,16 +527,29 @@ def tutor_cancel_confirm_keyboard(cancel_id: str):
     ])
 
 # ============================================================================
+# УНИВЕРСАЛЬНАЯ ФУНКЦИЯ ДЛЯ СОЗДАНИЯ КЛАВИАТУРЫ СО ВРЕМЕНЕМ
+# ============================================================================
+
+def create_time_keyboard(times: List[str], day_name: str, prefix: str = "confirm_time") -> InlineKeyboardMarkup:
+    kb = InlineKeyboardMarkup(inline_keyboard=[])
+    for time in times:
+        time_str = str(time).strip()
+        if not time_str:
+            continue
+        callback_data = f"{prefix}_{day_name}_{time_str}"
+        kb.inline_keyboard.append([InlineKeyboardButton(text=time_str, callback_data=callback_data)])
+    return kb
+
+# ============================================================================
 # ИСПРАВЛЕННАЯ ФУНКЦИЯ ДЛЯ СПИСКА ЗАНЯТИЙ (безопасная)
 # ============================================================================
 def lessons_list_keyboard(lessons: Dict, action_type: str = "reschedule"):
-    """Создает клавиатуру со списком занятий, безопасно обрабатывая отсутствие ключей"""
     kb = InlineKeyboardMarkup(inline_keyboard=[])
     
     for lesson_id, lesson in lessons.items():
-        student_name = lesson.get("student_name", "Неизвестный")
-        date_str = lesson.get("date_str", "??.??.????")
-        time_str = lesson.get("time", "??:??")
+        student_name = str(lesson.get("student_name", "Неизвестный")).strip()
+        date_str = str(lesson.get("date_str", "??.??.????")).strip()
+        time_str = str(lesson.get("time", "??:??")).strip()
         btn_text = f"{student_name} - {date_str} {time_str}"
         callback = f"{action_type}_{lesson_id}"
         kb.inline_keyboard.append([
@@ -662,18 +693,36 @@ def is_time_slot_booked(day_name: str, time_str: str) -> bool:
     
     return key in booked
 
+# ============================================================================
+# ИСПРАВЛЕННАЯ get_available_times (ВСЕГДА ВОЗВРАЩАЕТ СПИСОК СТРОК)
+# ============================================================================
+
 def get_available_times(day_name: str, schedule: Dict) -> List[str]:
-    all_times = schedule.get(day_name, [])
-    
-    if isinstance(all_times, str) and all_times == "нет":
+    try:
+        all_times = schedule.get(day_name, [])
+        print(f"📊 get_available_times: day={day_name}, all_times={all_times}")
+        
+        if isinstance(all_times, str) and all_times.lower() == "нет":
+            return []
+        if not all_times or not isinstance(all_times, list):
+            return []
+        
+        available = []
+        for time in all_times:
+            try:
+                time_str = str(time).strip()
+                if time_str and not is_time_slot_booked(day_name, time_str):
+                    available.append(time_str)
+            except Exception as e:
+                print(f"⚠️ Ошибка при проверке слота {time}: {e}")
+                continue
+        print(f"📊 available times for {day_name}: {available}")
+        return available
+    except Exception as e:
+        print(f"❌ КРИТИЧЕСКАЯ ОШИБКА в get_available_times: {e}")
+        import traceback
+        traceback.print_exc()
         return []
-    
-    if not all_times:
-        return []
-    
-    available = [time for time in all_times if not is_time_slot_booked(day_name, time)]
-    print(f"📊 get_available_times: {day_name} -> {available}")
-    return available
 
 def create_request_id():
     return str(uuid.uuid4())[:8]
@@ -700,12 +749,10 @@ def get_lesson_datetime(day_name: str, time_str: str) -> Optional[datetime]:
 # ИСПРАВЛЕННАЯ ФУНКЦИЯ get_student_lessons (гарантирует date_str и time)
 # ============================================================================
 def get_student_lessons(student_id: int) -> Dict:
-    """Получить подтвержденные занятия ученика с гарантированными ключами date_str и time"""
     confirmed = load_json(CONFIRMED_FILE)
     result = {}
     for lid, lesson in confirmed.items():
         if lesson.get("student_id") == student_id:
-            # Если нет date_str или time, генерируем из lesson_datetime
             if "date_str" not in lesson or "time" not in lesson:
                 try:
                     dt = datetime.fromisoformat(lesson.get("lesson_datetime", ""))
@@ -912,7 +959,7 @@ def format_schedule_for_preview(schedule_dict: Dict) -> str:
     return message
 
 # ============================================================================
-# ОБРАБОТЧИКИ СООБЩЕНИЙ
+# ОБРАБОТЧИКИ СООБЩЕНИЙ (с декоратором safe_handler)
 # ============================================================================
 
 async def start_handler(message: types.Message):
@@ -935,6 +982,7 @@ async def menu_button_handler(message: types.Message):
     msg = await message.answer("📌 Главное меню", reply_markup=main_menu_keyboard(user_id))
     log_message(user_id, msg.message_id)
 
+@safe_handler
 async def my_schedule_handler(callback: types.CallbackQuery, state: FSMContext):
     user_id = callback.from_user.id
     await state.set_state(MyScheduleStates.viewing_schedule)
@@ -953,6 +1001,7 @@ async def my_schedule_handler(callback: types.CallbackQuery, state: FSMContext):
     await callback.message.edit_text(message_text, reply_markup=back_btn, parse_mode="HTML")
     await callback.answer()
 
+@safe_handler
 async def first_lesson_handler(callback: types.CallbackQuery, state: FSMContext):
     await callback.message.edit_text(
         "👤 Как вас зовут?",
@@ -995,6 +1044,7 @@ async def first_lesson_class_handler(message: types.Message, state: FSMContext):
     msg = await message.answer("📖 Выберите предмет:", reply_markup=subjects_keyboard_single())
     log_message(message.from_user.id, msg.message_id)
 
+@safe_handler
 async def subject_single_handler(callback: types.CallbackQuery, state: FSMContext):
     subject = callback.data.replace("subject_single_", "")
     
@@ -1049,48 +1099,42 @@ async def subject_single_handler(callback: types.CallbackQuery, state: FSMContex
     await callback.answer()
 
 # ============================================================================
-# ИСПРАВЛЕННЫЙ time_select_handler
+# ИСПРАВЛЕННЫЙ time_select_handler с универсальной клавиатурой
 # ============================================================================
 
+@safe_handler
 async def time_select_handler(callback: types.CallbackQuery, state: FSMContext):
     day_name = callback.data.replace("time_", "")
-    print(f"time_select_handler: day_name={day_name}")
+    print(f"📞 time_select_handler: day_name={day_name}")
     
     schedule = load_json(SCHEDULE_FILE)
     if not schedule:
         schedule = DEFAULT_SCHEDULE
+        print("⚠️ Расписание пусто, используем DEFAULT_SCHEDULE")
     
     times = get_available_times(day_name, schedule)
-    print(f"Available times: {times}")
+    print(f"📞 Available times: {times}")
     
     if not times:
         await callback.answer("❌ На этот день нет доступных свободных времен", show_alert=True)
         return
     
-    kb = InlineKeyboardMarkup(inline_keyboard=[])
-    for time in times:
-        time_str = str(time).strip()
-        callback_data = f"confirm_time_{day_name}_{time_str}"
-        kb.inline_keyboard.append([InlineKeyboardButton(text=time_str, callback_data=callback_data)])
-    
+    kb = create_time_keyboard(times, day_name, "confirm_time")
     kb.inline_keyboard.append([InlineKeyboardButton(text="⬅️ Вернуться", callback_data="back_to_menu")])
     
-    try:
-        await callback.message.edit_text("⏰ Выберите время:", reply_markup=kb)
-    except Exception as e:
-        print(f"Ошибка при редактировании сообщения: {e}")
-        await callback.answer("Произошла ошибка, попробуйте снова", show_alert=True)
-    
+    await callback.message.edit_text("⏰ Выберите время:", reply_markup=kb)
     await callback.answer()
 
 # ============================================================================
-# ОСТАЛЬНЫЕ ОБРАБОТЧИКИ (включая перенос и отмену)
+# ОСТАЛЬНЫЕ ОБРАБОТЧИКИ (включая перенос и отмену) – все обёрнуты в safe_handler
 # ============================================================================
 
+@safe_handler
 async def confirm_time_handler(callback: types.CallbackQuery, state: FSMContext, bot: Bot):
     parts = callback.data.split("_")
     day_name = parts[2]
     time_str = "_".join(parts[3:])
+    print(f"📞 confirm_time_handler: day={day_name}, time={time_str}")
     
     data = await state.get_data()
     student_name = data.get("student_name", "Гость")
@@ -1103,7 +1147,6 @@ async def confirm_time_handler(callback: types.CallbackQuery, state: FSMContext,
         return
     
     lesson_datetime = get_lesson_datetime(day_name, time_str)
-    
     if not lesson_datetime:
         await callback.answer("❌ Ошибка: не удалось определить время занятия")
         return
@@ -1111,7 +1154,6 @@ async def confirm_time_handler(callback: types.CallbackQuery, state: FSMContext,
     cache_student_info(student_id, student_name, student_class)
     
     request_id = create_request_id()
-    
     pending = load_json(PENDING_FILE)
     pending[request_id] = {
         "student_id": student_id,
@@ -1122,7 +1164,6 @@ async def confirm_time_handler(callback: types.CallbackQuery, state: FSMContext,
         "timestamp": datetime.now(tz=MSK_TIMEZONE).isoformat(),
         "status": "pending"
     }
-    
     save_json(PENDING_FILE, pending)
     print(f"📝 Создан запрос на занятие: {request_id} - {student_name} ({student_class})")
     
@@ -1156,6 +1197,7 @@ async def confirm_time_handler(callback: types.CallbackQuery, state: FSMContext,
     await state.clear()
     await callback.answer()
 
+@safe_handler
 async def confirm_request_handler(callback: types.CallbackQuery, bot: Bot):
     request_id = callback.data.replace("confirm_", "")
     
@@ -1223,6 +1265,7 @@ async def confirm_request_handler(callback: types.CallbackQuery, bot: Bot):
     
     await callback.answer("✅ Запрос подтвержден")
 
+@safe_handler
 async def reject_request_handler(callback: types.CallbackQuery, bot: Bot):
     request_id = callback.data.replace("reject_", "")
     
@@ -1260,6 +1303,7 @@ async def reject_request_handler(callback: types.CallbackQuery, bot: Bot):
     
     await callback.answer("❌ Запрос отклонен")
 
+@safe_handler
 async def repeat_lesson_handler(callback: types.CallbackQuery, state: FSMContext):
     student_id = callback.from_user.id
     lessons = get_student_lessons(student_id)
@@ -1291,6 +1335,7 @@ async def repeat_lesson_handler(callback: types.CallbackQuery, state: FSMContext
     
     await callback.answer()
 
+@safe_handler
 async def repeat_time_select_handler(callback: types.CallbackQuery, state: FSMContext):
     day_name = callback.data.replace("repeat_time_", "")
     
@@ -1304,17 +1349,13 @@ async def repeat_time_select_handler(callback: types.CallbackQuery, state: FSMCo
         await callback.answer("❌ На этот день нет доступных свободных времен")
         return
     
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=time, callback_data=f"repeat_confirm_{day_name}_{time}")] for time in times
-    ])
-    
-    kb.inline_keyboard.append([
-        [InlineKeyboardButton(text="⬅️ Вернуться", callback_data="back_to_menu")]
-    ])
+    kb = create_time_keyboard(times, day_name, "repeat_confirm")
+    kb.inline_keyboard.append([InlineKeyboardButton(text="⬅️ Вернуться", callback_data="back_to_menu")])
     
     await callback.message.edit_text("⏰ Выберите время:", reply_markup=kb)
     await callback.answer()
 
+@safe_handler
 async def repeat_confirm_handler(callback: types.CallbackQuery, state: FSMContext, bot: Bot):
     parts = callback.data.split("_")
     day_name = parts[2]
@@ -1393,9 +1434,10 @@ async def repeat_confirm_handler(callback: types.CallbackQuery, state: FSMContex
     await callback.answer()
 
 # ============================================================================
-# ПРОСЬБА О ПЕРЕНОСЕ ОТ РЕПЕТИТОРА
+# ПРОСЬБА О ПЕРЕНОСЕ ОТ РЕПЕТИТОРА (все обёрнуты в safe_handler)
 # ============================================================================
 
+@safe_handler
 async def tutor_reschedule_request_handler(callback: types.CallbackQuery, state: FSMContext):
     lessons = get_tutor_lessons()
     
@@ -1417,6 +1459,7 @@ async def tutor_reschedule_request_handler(callback: types.CallbackQuery, state:
     )
     await callback.answer()
 
+@safe_handler
 async def tutor_reschedule_pick_handler(callback: types.CallbackQuery, state: FSMContext):
     lesson_id = callback.data.replace("tutor_reschedule_pick_", "")
     
@@ -1475,6 +1518,7 @@ async def tutor_reschedule_pick_handler(callback: types.CallbackQuery, state: FS
     await state.set_state(TutorRescheduleStates.waiting_for_new_time)
     await callback.answer()
 
+@safe_handler
 async def tutor_reschedule_day_handler(callback: types.CallbackQuery, state: FSMContext):
     day_name = callback.data.replace("tutor_reschedule_day_", "")
     
@@ -1488,17 +1532,13 @@ async def tutor_reschedule_day_handler(callback: types.CallbackQuery, state: FSM
         await callback.answer("❌ На этот день нет доступных свободных времен")
         return
     
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=time, callback_data=f"tutor_reschedule_confirm_{day_name}_{time}")] for time in times
-    ])
-    
-    kb.inline_keyboard.append([
-        [InlineKeyboardButton(text="⬅️ Назад", callback_data="back_to_menu")]
-    ])
+    kb = create_time_keyboard(times, day_name, "tutor_reschedule_confirm")
+    kb.inline_keyboard.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="back_to_menu")])
     
     await callback.message.edit_text("⏰ Выберите новое время:", reply_markup=kb)
     await callback.answer()
 
+@safe_handler
 async def tutor_reschedule_confirm_handler(callback: types.CallbackQuery, state: FSMContext, bot: Bot):
     parts = callback.data.split("_")
     day_name = parts[3]
@@ -1569,6 +1609,7 @@ async def tutor_reschedule_confirm_handler(callback: types.CallbackQuery, state:
     await state.clear()
     await callback.answer()
 
+@safe_handler
 async def student_reschedule_agree_handler(callback: types.CallbackQuery, bot: Bot):
     reschedule_id = callback.data.replace("student_reschedule_agree_", "")
     
@@ -1630,6 +1671,7 @@ async def student_reschedule_agree_handler(callback: types.CallbackQuery, bot: B
     
     await callback.answer("✅ Вы согласились на перенос")
 
+@safe_handler
 async def student_reschedule_decline_handler(callback: types.CallbackQuery, bot: Bot):
     reschedule_id = callback.data.replace("student_reschedule_decline_", "")
     
@@ -1667,6 +1709,7 @@ async def student_reschedule_decline_handler(callback: types.CallbackQuery, bot:
 # УВЕДОМЛЕНИЕ ВСЕХ УЧЕНИКОВ
 # ============================================================================
 
+@safe_handler
 async def broadcast_message_handler(callback: types.CallbackQuery, state: FSMContext):
     await state.set_state(BroadcastMessageStates.waiting_for_message)
     
@@ -1730,9 +1773,10 @@ async def broadcast_text_handler(message: types.Message, state: FSMContext, bot:
     await state.clear()
 
 # ============================================================================
-# ИСПРАВЛЕННЫЕ ОБРАБОТЧИКИ ДЛЯ ПЕРЕНОСА ЗАНЯТИЙ
+# ИСПРАВЛЕННЫЕ ОБРАБОТЧИКИ ДЛЯ ПЕРЕНОСА ЗАНЯТИЙ (все обёрнуты в safe_handler)
 # ============================================================================
 
+@safe_handler
 async def reschedule_lesson_handler(callback: types.CallbackQuery, state: FSMContext):
     print("📞 reschedule_lesson_handler вызван")
     lessons = get_student_lessons(callback.from_user.id)
@@ -1750,21 +1794,14 @@ async def reschedule_lesson_handler(callback: types.CallbackQuery, state: FSMCon
     
     await state.set_state(RescheduleStates.choosing_lesson)
     
-    try:
-        await callback.message.edit_text(
-            "📅 Выберите занятие для переноса:",
-            reply_markup=lessons_list_keyboard(lessons, "reschedule_pick")
-        )
-        print("✅ Клавиатура для переноса отправлена")
-    except Exception as e:
-        print(f"❌ Ошибка в reschedule_lesson_handler: {e}")
-        import traceback
-        traceback.print_exc()
-        await callback.answer("Произошла ошибка, попробуйте позже", show_alert=True)
-        return
-    
+    await callback.message.edit_text(
+        "📅 Выберите занятие для переноса:",
+        reply_markup=lessons_list_keyboard(lessons, "reschedule_pick")
+    )
+    print("✅ Клавиатура для переноса отправлена")
     await callback.answer()
 
+@safe_handler
 async def reschedule_pick_handler(callback: types.CallbackQuery, state: FSMContext):
     print(f"📞 reschedule_pick_handler вызван, data: {callback.data}")
     lesson_id = callback.data.replace("reschedule_pick_", "")
@@ -1780,7 +1817,6 @@ async def reschedule_pick_handler(callback: types.CallbackQuery, state: FSMConte
     lesson = confirmed[lesson_id]
     print(f"📞 lesson: {lesson}")
     
-    # Гарантируем наличие date_str и time
     if "date_str" not in lesson or "time" not in lesson:
         try:
             dt = datetime.fromisoformat(lesson.get("lesson_datetime", ""))
@@ -1822,7 +1858,6 @@ async def reschedule_pick_handler(callback: types.CallbackQuery, state: FSMConte
             ])
             added_days += 1
     
-    # Если нет доступных дней, сообщаем об этом и возвращаемся
     if added_days == 0:
         await callback.answer("❌ Нет доступных дней для переноса", show_alert=True)
         await callback.message.edit_text(
@@ -1837,19 +1872,12 @@ async def reschedule_pick_handler(callback: types.CallbackQuery, state: FSMConte
         [InlineKeyboardButton(text="⬅️ Назад", callback_data="back_to_menu")]
     ])
     
-    try:
-        await callback.message.edit_text("📅 Выберите новый день:", reply_markup=kb)
-        print("✅ Клавиатура с днями отправлена")
-    except Exception as e:
-        print(f"❌ Ошибка при редактировании сообщения: {e}")
-        import traceback
-        traceback.print_exc()
-        await callback.answer("Произошла ошибка, попробуйте позже", show_alert=True)
-        return
-    
+    await callback.message.edit_text("📅 Выберите новый день:", reply_markup=kb)
+    print("✅ Клавиатура с днями отправлена")
     await state.set_state(RescheduleStates.waiting_for_new_time)
     await callback.answer()
 
+@safe_handler
 async def reschedule_day_handler(callback: types.CallbackQuery, state: FSMContext):
     day_name = callback.data.replace("reschedule_day_", "")
     print(f"📞 reschedule_day_handler: day={day_name}")
@@ -1862,17 +1890,13 @@ async def reschedule_day_handler(callback: types.CallbackQuery, state: FSMContex
         await callback.answer("❌ На этот день нет доступных свободных времен")
         return
     
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=time, callback_data=f"reschedule_confirm_{day_name}_{time}")] for time in times
-    ])
-    
-    kb.inline_keyboard.append([
-        [InlineKeyboardButton(text="⬅️ Назад", callback_data="back_to_menu")]
-    ])
+    kb = create_time_keyboard(times, day_name, "reschedule_confirm")
+    kb.inline_keyboard.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="back_to_menu")])
     
     await callback.message.edit_text("⏰ Выберите новое время:", reply_markup=kb)
     await callback.answer()
 
+@safe_handler
 async def reschedule_confirm_handler(callback: types.CallbackQuery, state: FSMContext, bot: Bot):
     parts = callback.data.split("_")
     day_name = parts[2]
@@ -1956,6 +1980,7 @@ async def reschedule_confirm_handler(callback: types.CallbackQuery, state: FSMCo
     await state.clear()
     await callback.answer()
 
+@safe_handler
 async def confirm_reschedule_handler(callback: types.CallbackQuery, bot: Bot):
     reschedule_id = callback.data.replace("confirm_reschedule_", "")
     
@@ -2021,6 +2046,7 @@ async def confirm_reschedule_handler(callback: types.CallbackQuery, bot: Bot):
     
     await callback.answer("✅ Перенос подтвержден")
 
+@safe_handler
 async def reject_reschedule_handler(callback: types.CallbackQuery, bot: Bot):
     reschedule_id = callback.data.replace("reject_reschedule_", "")
     
@@ -2058,6 +2084,11 @@ async def reject_reschedule_handler(callback: types.CallbackQuery, bot: Bot):
     
     await callback.answer("❌ Перенос отклонен")
 
+# ============================================================================
+# ОТМЕНА ЗАНЯТИЙ
+# ============================================================================
+
+@safe_handler
 async def cancel_lesson_handler(callback: types.CallbackQuery, state: FSMContext):
     lessons = get_student_lessons(callback.from_user.id)
     
@@ -2078,6 +2109,7 @@ async def cancel_lesson_handler(callback: types.CallbackQuery, state: FSMContext
     
     await callback.answer()
 
+@safe_handler
 async def cancel_pick_handler(callback: types.CallbackQuery, state: FSMContext, bot: Bot):
     lesson_id = callback.data.replace("cancel_pick_", "")
     
@@ -2152,6 +2184,7 @@ async def cancel_pick_handler(callback: types.CallbackQuery, state: FSMContext, 
     await state.clear()
     await callback.answer()
 
+@safe_handler
 async def confirm_cancel_handler(callback: types.CallbackQuery, bot: Bot):
     cancel_id = callback.data.replace("confirm_cancel_", "")
     
@@ -2195,6 +2228,7 @@ async def confirm_cancel_handler(callback: types.CallbackQuery, bot: Bot):
     
     await callback.answer("✅ Отмена подтверждена")
 
+@safe_handler
 async def reject_cancel_handler(callback: types.CallbackQuery, bot: Bot):
     cancel_id = callback.data.replace("reject_cancel_", "")
     
@@ -2232,6 +2266,7 @@ async def reject_cancel_handler(callback: types.CallbackQuery, bot: Bot):
     
     await callback.answer("❌ Отмена отклонена")
 
+@safe_handler
 async def back_to_menu_handler(callback: types.CallbackQuery, state: FSMContext):
     await state.clear()
     
@@ -2242,9 +2277,10 @@ async def back_to_menu_handler(callback: types.CallbackQuery, state: FSMContext)
     await callback.answer()
 
 # ============================================================================
-# РАСПИСАНИЕ (ИНТЕРАКТИВНОЕ РЕДАКТИРОВАНИЕ)
+# РАСПИСАНИЕ (ИНТЕРАКТИВНОЕ РЕДАКТИРОВАНИЕ) – все обёрнуты в safe_handler
 # ============================================================================
 
+@safe_handler
 async def interactive_day_select_handler(callback: types.CallbackQuery, state: FSMContext):
     day_name = callback.data.replace("iday_", "")
     day_ru = DAYS_RU.get(day_name, day_name)
@@ -2266,6 +2302,7 @@ async def interactive_day_select_handler(callback: types.CallbackQuery, state: F
     
     await callback.answer()
 
+@safe_handler
 async def interactive_save_handler(callback: types.CallbackQuery, state: FSMContext):
     data = await state.get_data()
     
@@ -2345,6 +2382,7 @@ async def interactive_time_input_handler(message: types.Message, state: FSMConte
     
     await state.set_state(InteractiveScheduleStates.choosing_day)
 
+@safe_handler
 async def edit_schedule_button_handler(callback: types.CallbackQuery, state: FSMContext):
     current_schedule = load_json(SCHEDULE_FILE) or DEFAULT_SCHEDULE
     
@@ -2373,6 +2411,7 @@ async def edit_schedule_button_handler(callback: types.CallbackQuery, state: FSM
     
     await callback.answer()
 
+@safe_handler
 async def back_to_schedule_menu_handler(callback: types.CallbackQuery, state: FSMContext):
     data = await state.get_data()
     
@@ -2473,7 +2512,7 @@ async def start_bot():
             print("🤖 Initializing Telegram bot...")
             print("🔧 Creating bot...")
             
-            # ✅ УДАЛЯЕМ ВЕБХУК ПЕРЕД ЗАПУСКОМ POLLING
+            # Удаляем вебхук перед запуском polling
             print("📡 Удаляем вебхук...")
             await bot.delete_webhook(drop_pending_updates=True)
             print("✅ Вебхук удалён")
@@ -2488,7 +2527,7 @@ async def start_bot():
             dp.message.register(interactive_time_input_handler, InteractiveScheduleStates.waiting_for_start_time)
             dp.message.register(broadcast_text_handler, BroadcastMessageStates.waiting_for_message)
             
-            # Регистрация callback обработчиков
+            # Регистрация callback обработчиков (все уже обёрнуты в safe_handler)
             dp.callback_query.register(first_lesson_handler, F.data == "first_lesson")
             dp.callback_query.register(repeat_lesson_handler, F.data == "repeat_lesson")
             dp.callback_query.register(reschedule_lesson_handler, F.data == "reschedule_lesson")
