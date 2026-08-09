@@ -624,21 +624,21 @@ def get_student_info(student_id: int) -> Optional[Dict]:
 def get_week_dates(start_date: datetime = None) -> Dict:
     if start_date is None:
         start_date = datetime.now(tz=MSK_TIMEZONE)
-    
     if start_date.tzinfo is None:
         start_date = start_date.replace(tzinfo=MSK_TIMEZONE)
     
     current_weekday = start_date.weekday()
-    
-    if current_weekday == 6:
+    if current_weekday == 6:  # воскресенье
         week_start = start_date + timedelta(days=1)
     else:
         days_back = current_weekday
         week_start = start_date - timedelta(days=days_back)
     
+    # Устанавливаем начало недели на 00:00:00
+    week_start = week_start.replace(hour=0, minute=0, second=0, microsecond=0)
+    
     days_map = {0: "Monday", 1: "Tuesday", 2: "Wednesday",
                 3: "Thursday", 4: "Friday", 5: "Saturday"}
-    
     days_ru = {
         "Monday": "Понедельник",
         "Tuesday": "Вторник",
@@ -656,6 +656,42 @@ def get_week_dates(start_date: datetime = None) -> Dict:
         week[day_name] = (date, date_str)
     
     return week
+
+# ============================================================================
+# ИСПРАВЛЕННАЯ get_tutor_lessons С ПОДРОБНЫМ ЛОГИРОВАНИЕМ
+# ============================================================================
+
+def get_tutor_lessons() -> Dict:
+    confirmed = load_json(CONFIRMED_FILE)
+    week = get_week_dates()
+    tutor_lessons = {}
+    
+    week_start = week["Monday"][0]
+    week_end = week["Saturday"][0] + timedelta(days=1)
+    print(f"📊 get_tutor_lessons: week_start={week_start}, week_end={week_end}")
+    print(f"📊 Все занятия: {confirmed}")
+    
+    for lesson_id, lesson in confirmed.items():
+        try:
+            lesson_date = datetime.fromisoformat(lesson.get("lesson_datetime", ""))
+            if lesson_date.tzinfo is None:
+                lesson_date = lesson_date.replace(tzinfo=MSK_TIMEZONE)
+            else:
+                lesson_date = lesson_date.astimezone(MSK_TIMEZONE)
+            print(f"📊 lesson {lesson_id}: date={lesson_date}, in range? {week_start <= lesson_date < week_end}")
+            if week_start <= lesson_date < week_end:
+                if "date_str" not in lesson or "time" not in lesson:
+                    lesson["date_str"] = lesson_date.strftime("%d.%m.%Y")
+                    lesson["time"] = lesson_date.strftime("%H:%M")
+                tutor_lessons[lesson_id] = lesson
+        except Exception as e:
+            print(f"⚠️ Ошибка при обработке tutor lesson {lesson_id}: {e}")
+    
+    return tutor_lessons
+
+# ============================================================================
+# ОСТАЛЬНЫЕ ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
+# ============================================================================
 
 def get_booked_times() -> Dict[str, bool]:
     booked: Dict[str, bool] = {}
@@ -693,10 +729,6 @@ def is_time_slot_booked(day_name: str, time_str: str) -> bool:
     booked = get_booked_times()
     
     return key in booked
-
-# ============================================================================
-# ИСПРАВЛЕННАЯ get_available_times (ВСЕГДА ВОЗВРАЩАЕТ СПИСОК СТРОК)
-# ============================================================================
 
 def get_available_times(day_name: str, schedule: Dict) -> List[str]:
     try:
@@ -746,9 +778,6 @@ def get_lesson_datetime(day_name: str, time_str: str) -> Optional[datetime]:
     
     return dt
 
-# ============================================================================
-# ИСПРАВЛЕННАЯ ФУНКЦИЯ get_student_lessons (гарантирует date_str и time)
-# ============================================================================
 def get_student_lessons(student_id: int) -> Dict:
     confirmed = load_json(CONFIRMED_FILE)
     result = {}
@@ -767,34 +796,6 @@ def get_student_lessons(student_id: int) -> Dict:
                     lesson["time"] = "??:??"
             result[lid] = lesson
     return result
-
-def get_tutor_lessons() -> Dict:
-    confirmed = load_json(CONFIRMED_FILE)
-    week = get_week_dates()
-    
-    tutor_lessons = {}
-    
-    for lesson_id, lesson in confirmed.items():
-        try:
-            lesson_date = datetime.fromisoformat(lesson.get("lesson_datetime", ""))
-            
-            if lesson_date.tzinfo is None:
-                lesson_date = lesson_date.replace(tzinfo=MSK_TIMEZONE)
-            
-            week_start = week["Monday"][0]
-            week_end = week["Saturday"][0] + timedelta(days=1)
-            
-            if week_start <= lesson_date < week_end:
-                if "date_str" not in lesson or "time" not in lesson:
-                    lesson["date_str"] = lesson_date.strftime("%d.%m.%Y")
-                    lesson["time"] = lesson_date.strftime("%H:%M")
-                tutor_lessons[lesson_id] = lesson
-        
-        except Exception as e:
-            print(f"⚠️ Ошибка при обработке tutor lesson {lesson_id}: {e}")
-            pass
-    
-    return tutor_lessons
 
 def get_all_students() -> Dict[int, Dict]:
     all_students = {}
@@ -1234,6 +1235,9 @@ async def confirm_request_handler(callback: types.CallbackQuery, bot: Bot):
     }
     
     save_json(CONFIRMED_FILE, confirmed)
+    
+    # ✅ ДОБАВЛЕН ПРИНТ ДЛЯ ОТСЛЕЖИВАНИЯ СОХРАНЁННОЙ ДАТЫ
+    print(f"📝 СОХРАНЕНО ЗАНЯТИЕ: {lesson_id} -> {confirmed[lesson_id]}")
     
     del pending[request_id]
     save_json(PENDING_FILE, pending)
@@ -1809,10 +1813,6 @@ async def reschedule_lesson_handler(callback: types.CallbackQuery, state: FSMCon
     print("✅ Клавиатура для переноса отправлена")
     await callback.answer()
 
-# ============================================================================
-# ИСПРАВЛЕННЫЙ reschedule_pick_handler (С ПРОВЕРКАМИ И ПРИНТАМИ)
-# ============================================================================
-
 @safe_handler
 async def reschedule_pick_handler(callback: types.CallbackQuery, state: FSMContext):
     print(f"📞 reschedule_pick_handler вызван, data: {callback.data}")
@@ -1865,7 +1865,6 @@ async def reschedule_pick_handler(callback: types.CallbackQuery, state: FSMConte
         if times:
             date_obj, date_str = week[day_name]
             btn_text = f"{days_ru[day_name]}, {date_str}"
-            # Приводим к строке на всякий случай
             btn_text = str(btn_text)
             callback_data = f"reschedule_day_{day_name}"
             print(f"📞 Добавляем кнопку: text='{btn_text}', callback='{callback_data}'")
@@ -1889,10 +1888,6 @@ async def reschedule_pick_handler(callback: types.CallbackQuery, state: FSMConte
     print("✅ Клавиатура с днями отправлена")
     await state.set_state(RescheduleStates.waiting_for_new_time)
     await callback.answer()
-
-# ============================================================================
-# ОСТАЛЬНЫЕ ОБРАБОТЧИКИ (reschedule_day, confirm, cancel, etc.)
-# ============================================================================
 
 @safe_handler
 async def reschedule_day_handler(callback: types.CallbackQuery, state: FSMContext):
