@@ -658,18 +658,21 @@ def get_week_dates(start_date: datetime = None) -> Dict:
     return week
 
 # ============================================================================
-# ИСПРАВЛЕННАЯ get_tutor_lessons С ПОДРОБНЫМ ЛОГИРОВАНИЕМ
+# ИСПРАВЛЕННАЯ get_tutor_lessons (гарантированно показывает занятия текущей недели)
 # ============================================================================
 
 def get_tutor_lessons() -> Dict:
     confirmed = load_json(CONFIRMED_FILE)
-    week = get_week_dates()
     tutor_lessons = {}
     
-    week_start = week["Monday"][0]
-    week_end = week["Saturday"][0] + timedelta(days=1)
-    print(f"📊 get_tutor_lessons: week_start={week_start}, week_end={week_end}")
-    print(f"📊 Все занятия: {confirmed}")
+    # Вычисляем начало и конец текущей недели (понедельник 00:00 – воскресенье 23:59) в MSK
+    now = datetime.now(tz=MSK_TIMEZONE)
+    start_of_week = now - timedelta(days=now.weekday())
+    start_of_week = start_of_week.replace(hour=0, minute=0, second=0, microsecond=0)
+    end_of_week = start_of_week + timedelta(days=7)
+    
+    print(f"📊 get_tutor_lessons: start_of_week={start_of_week}, end_of_week={end_of_week}")
+    print(f"📊 Всего занятий в файле: {len(confirmed)}")
     
     for lesson_id, lesson in confirmed.items():
         try:
@@ -678,8 +681,10 @@ def get_tutor_lessons() -> Dict:
                 lesson_date = lesson_date.replace(tzinfo=MSK_TIMEZONE)
             else:
                 lesson_date = lesson_date.astimezone(MSK_TIMEZONE)
-            print(f"📊 lesson {lesson_id}: date={lesson_date}, in range? {week_start <= lesson_date < week_end}")
-            if week_start <= lesson_date < week_end:
+            
+            print(f"📊 lesson {lesson_id}: date={lesson_date}, in range? {start_of_week <= lesson_date < end_of_week}")
+            
+            if start_of_week <= lesson_date < end_of_week:
                 if "date_str" not in lesson or "time" not in lesson:
                     lesson["date_str"] = lesson_date.strftime("%d.%m.%Y")
                     lesson["time"] = lesson_date.strftime("%H:%M")
@@ -687,6 +692,7 @@ def get_tutor_lessons() -> Dict:
         except Exception as e:
             print(f"⚠️ Ошибка при обработке tutor lesson {lesson_id}: {e}")
     
+    print(f"📊 Отфильтровано занятий: {len(tutor_lessons)}")
     return tutor_lessons
 
 # ============================================================================
@@ -1236,7 +1242,7 @@ async def confirm_request_handler(callback: types.CallbackQuery, bot: Bot):
     
     save_json(CONFIRMED_FILE, confirmed)
     
-    # ✅ ДОБАВЛЕН ПРИНТ ДЛЯ ОТСЛЕЖИВАНИЯ СОХРАНЁННОЙ ДАТЫ
+    # Логируем сохранённое занятие
     print(f"📝 СОХРАНЕНО ЗАНЯТИЕ: {lesson_id} -> {confirmed[lesson_id]}")
     
     del pending[request_id]
@@ -2278,15 +2284,21 @@ async def reject_cancel_handler(callback: types.CallbackQuery, bot: Bot):
     
     await callback.answer("❌ Отмена отклонена")
 
+# ============================================================================
+# ИСПРАВЛЕННЫЙ back_to_menu_handler (без ошибки "message is not modified")
+# ============================================================================
+
 @safe_handler
 async def back_to_menu_handler(callback: types.CallbackQuery, state: FSMContext):
     await state.clear()
-    
     user_id = callback.from_user.id
-    
-    await callback.message.edit_text("📌 Главное меню", reply_markup=main_menu_keyboard(user_id))
-    
-    await callback.answer()
+    try:
+        await callback.message.edit_text("📌 Главное меню", reply_markup=main_menu_keyboard(user_id))
+    except Exception as e:
+        if "message is not modified" in str(e):
+            await callback.answer()
+        else:
+            raise
 
 # ============================================================================
 # РАСПИСАНИЕ (ИНТЕРАКТИВНОЕ РЕДАКТИРОВАНИЕ) – все обёрнуты в safe_handler
