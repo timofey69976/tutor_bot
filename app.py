@@ -31,6 +31,7 @@ if not TOKEN:
 TUTOR_ID = 1339816111
 
 bot = Bot(token=TOKEN)
+bot.session.timeout = 120
 storage = MemoryStorage()
 dp = Dispatcher(storage=storage)
 
